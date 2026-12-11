@@ -12,7 +12,6 @@
 
 #include "circt/Dialect/HW/InnerSymbolTable.h"
 #include "circt/Dialect/HW/HWOpInterfaces.h"
-#include "mlir/IR/AttrTypeSubElements.h"
 #include "mlir/IR/Threading.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/Support/Debug.h"
@@ -22,14 +21,6 @@ using namespace hw;
 
 namespace circt {
 namespace hw {
-
-void addInnerRefReplacement(mlir::AttrTypeReplacer &replacer,
-                            std::function<InnerRefAttr(InnerRefAttr)> lookup) {
-  replacer.addReplacement([lookup = std::move(lookup)](InnerRefAttr ref) {
-    auto replacement = lookup(ref);
-    return std::pair{replacement ? replacement : ref, WalkResult::skip()};
-  });
-}
 
 //===----------------------------------------------------------------------===//
 // InnerSymbolTable

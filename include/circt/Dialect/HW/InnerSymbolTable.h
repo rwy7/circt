@@ -21,20 +21,10 @@
 #include "llvm/ADT/StringRef.h"
 #include <functional>
 
-namespace mlir {
-class AttrTypeReplacer;
-}
-
 namespace circt {
 namespace hw {
 
 class InnerSymbolOpInterface;
-
-/// Register a replacement for whole inner references. Return a null attribute
-/// from `lookup` to leave a reference unchanged. Use a fresh replacer when
-/// changing the mapping, since replacement results are cached.
-void addInnerRefReplacement(mlir::AttrTypeReplacer &replacer,
-                            std::function<InnerRefAttr(InnerRefAttr)> lookup);
 
 /// The target of an inner symbol, the entity the symbol is a handle for.
 class InnerSymTarget {

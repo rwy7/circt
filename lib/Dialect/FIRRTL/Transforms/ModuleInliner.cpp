@@ -176,6 +176,7 @@
 #include "circt/Support/Debug.h"
 #include "circt/Support/LLVM.h"
 #include "circt/Support/Utils.h"
+#include "mlir/IR/AttrTypeSubElements.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Threading.h"
 #include "mlir/Pass/Pass.h"
@@ -1223,13 +1224,14 @@ static LogicalResult replaceInnerRefUsers(ArrayRef<Operation *> newOps,
                                           StringAttr newModule) {
   hw::InnerRefAttr foreign;
   mlir::AttrTypeReplacer replacer;
-  hw::addInnerRefReplacement(replacer, [&](InnerRefAttr ref) -> InnerRefAttr {
+  replacer.addReplacement([&](InnerRefAttr ref) {
     if (ref.getModule() == oldModule)
       if (auto name = map.lookup(ref.getName()))
-        return InnerRefAttr::get(newModule, name);
+        return std::pair{InnerRefAttr::get(newModule, name),
+                         WalkResult::skip()};
     if (!foreign)
       foreign = ref;
-    return {};
+    return std::pair{ref, WalkResult::skip()};
   });
   for (auto *op : newOps) {
     replacer.recursivelyReplaceElementsIn(op);

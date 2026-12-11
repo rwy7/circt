@@ -224,11 +224,11 @@ TEST(InnerSymbolTableTest, InsertOp) {
       payload({InnerRefAttr::get(oldParent, portName),
                InnerRefAttr::get(oldParent, retained.getName()), foreign}));
   AttrTypeReplacer replacer;
-  addInnerRefReplacement(replacer, [&](InnerRefAttr ref) -> InnerRefAttr {
+  replacer.addReplacement([&](InnerRefAttr ref) {
     if (ref.getModule() == oldParent)
       if (auto name = result.lookup(ref.getName()))
-        return InnerRefAttr::get(newParent, name);
-    return {};
+        ref = InnerRefAttr::get(newParent, name);
+    return std::pair{ref, WalkResult::skip()};
   });
   replacer.replaceElementsIn(wire);
   EXPECT_EQ(
