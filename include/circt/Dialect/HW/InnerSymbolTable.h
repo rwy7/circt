@@ -19,9 +19,22 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/SymbolTable.h"
 #include "llvm/ADT/StringRef.h"
+#include <functional>
+
+namespace mlir {
+class AttrTypeReplacer;
+}
 
 namespace circt {
 namespace hw {
+
+class InnerSymbolOpInterface;
+
+/// Register a replacement for whole inner references. Return a null attribute
+/// from `lookup` to leave a reference unchanged. Use a fresh replacer when
+/// changing the mapping, since replacement results are cached.
+void addInnerRefReplacement(mlir::AttrTypeReplacer &replacer,
+                            std::function<InnerRefAttr(InnerRefAttr)> lookup);
 
 /// The target of an inner symbol, the entity the symbol is a handle for.
 class InnerSymTarget {
@@ -136,6 +149,27 @@ public:
     return dyn_cast_or_null<T>(lookupOp(name));
   }
 
+  /// Insert a symbol with the given preferred name and return its actual name,
+  /// uniquing it as necessary. If the name already maps to the same target,
+  /// return it unchanged. Unlike mlir::SymbolTable::insert, this only changes
+  /// the table; the caller is responsible for using the returned name in IR.
+  StringAttr insert(StringAttr name, const InnerSymTarget &target);
+
+  /// Register all inner symbols on an op whose enclosing inner symbol table
+  /// is this table's owner. Unique conflicting names in the table and on the
+  /// op, preserving nonconflicting names, field IDs, and visibility. Return
+  /// a map from each original name to its final name, including unchanged
+  /// names. The original names on the op must be distinct. Inner references
+  /// are not updated.
+  DenseMap<StringAttr, StringAttr> insert(InnerSymbolOpInterface op);
+
+  /// Change the target of an existing symbol. Neither inspect nor modify the
+  /// IR; the caller is responsible for keeping the table and IR consistent.
+  void update(StringAttr name, const InnerSymTarget &target);
+
+  /// Remove the symbol with the given name from the table, without changing IR.
+  void remove(StringAttr name);
+
   /// Get InnerSymbol for an operation.
   static StringAttr getInnerSymbol(Operation *op);
 
@@ -202,6 +236,9 @@ private:
 
   /// This maps inner symbol names to their targets.
   TableTy symbolTable;
+
+  /// Counter used to unique names during insertion.
+  unsigned uniquingCounter = 0;
 };
 
 /// This class represents a collection of InnerSymbolTable's.

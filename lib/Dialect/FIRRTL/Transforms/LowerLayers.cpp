@@ -18,6 +18,7 @@
 #include "circt/Dialect/FIRRTL/Passes.h"
 #include "circt/Dialect/HW/HierPathCache.h"
 #include "circt/Dialect/HW/InnerSymbolNamespace.h"
+#include "circt/Dialect/HW/InnerSymbolTable.h"
 #include "circt/Dialect/SV/SVOps.h"
 #include "circt/Support/Utils.h"
 #include "mlir/IR/IRMapping.h"
@@ -1124,12 +1125,12 @@ LogicalResult LowerLayersPass::runOnModuleBody(FModuleOp moduleOp,
     // Update verbatims that target operations extracted alongside.
     if (!verbatims.empty()) {
       mlir::AttrTypeReplacer replacer;
-      replacer.addReplacement(
-          [&innerRefMap](hw::InnerRefAttr ref) -> std::optional<Attribute> {
+      hw::addInnerRefReplacement(
+          replacer, [&innerRefMap](hw::InnerRefAttr ref) -> hw::InnerRefAttr {
             auto it = innerRefMap.find(ref);
             if (it != innerRefMap.end())
               return hw::InnerRefAttr::get(it->second.second, ref.getName());
-            return std::nullopt;
+            return {};
           });
       for (auto verbatim : verbatims)
         replacer.replaceElementsIn(verbatim);

@@ -12,7 +12,9 @@
 
 #include "circt/Dialect/HW/InnerSymbolTable.h"
 #include "circt/Dialect/HW/HWOpInterfaces.h"
+#include "mlir/IR/AttrTypeSubElements.h"
 #include "mlir/IR/Threading.h"
+#include "llvm/ADT/SmallString.h"
 #include "llvm/Support/Debug.h"
 
 using namespace circt;
@@ -20,6 +22,14 @@ using namespace hw;
 
 namespace circt {
 namespace hw {
+
+void addInnerRefReplacement(mlir::AttrTypeReplacer &replacer,
+                            std::function<InnerRefAttr(InnerRefAttr)> lookup) {
+  replacer.addReplacement([lookup = std::move(lookup)](InnerRefAttr ref) {
+    auto replacement = lookup(ref);
+    return std::pair{replacement ? replacement : ref, WalkResult::skip()};
+  });
+}
 
 //===----------------------------------------------------------------------===//
 // InnerSymbolTable
@@ -119,6 +129,73 @@ Operation *InnerSymbolTable::lookupOp(StringAttr name) const {
     return result.getOp();
   return nullptr;
 }
+
+StringAttr InnerSymbolTable::insert(StringAttr name,
+                                    const InnerSymTarget &target) {
+  assert(name && !name.getValue().empty() && target);
+  auto [it, inserted] = symbolTable.try_emplace(name, target);
+  if (inserted || it->second == target)
+    return name;
+
+  auto *context = name.getContext();
+  auto nameBuffer = SymbolTable::generateSymbolName<128>(
+      name.getValue(),
+      [&](StringRef candidate) {
+        return !symbolTable
+                    .try_emplace(StringAttr::get(context, candidate), target)
+                    .second;
+      },
+      uniquingCounter);
+  return StringAttr::get(context, nameBuffer);
+}
+
+DenseMap<StringAttr, StringAttr>
+InnerSymbolTable::insert(InnerSymbolOpInterface op) {
+  assert(op->getParentWithTrait<OpTrait::InnerSymbolTable>() == innerSymTblOp &&
+         "expected op to be nested in this inner symbol table");
+  auto attr = op.getInnerSymAttr();
+  if (!attr)
+    return {};
+
+  DenseMap<StringAttr, StringAttr> names;
+  // Reserve all available names before generating any suffixed names.
+  bool hasConflict = false;
+  for (auto prop : attr) {
+    auto name = prop.getName();
+    [[maybe_unused]] bool distinct = names.try_emplace(name, name).second;
+    assert(distinct && "expected distinct inner symbol names on the op");
+    InnerSymTarget target(op, prop.getFieldID());
+    auto [it, inserted] = symbolTable.try_emplace(name, target);
+    if (!inserted && !(it->second == target))
+      hasConflict = true;
+  }
+  if (!hasConflict)
+    return names;
+
+  SmallVector<InnerSymPropertiesAttr> props(attr.getProps());
+  auto *context = op->getContext();
+  for (auto &prop : props) {
+    auto name = prop.getName();
+    auto fieldID = prop.getFieldID();
+    auto uniqueName = insert(name, InnerSymTarget(op, fieldID));
+    if (uniqueName != name) {
+      names[name] = uniqueName;
+      prop = InnerSymPropertiesAttr::get(context, uniqueName, fieldID,
+                                         prop.getSymVisibility());
+    }
+  }
+  op.setInnerSymbolAttr(InnerSymAttr::get(context, props));
+  return names;
+}
+
+void InnerSymbolTable::update(StringAttr name, const InnerSymTarget &target) {
+  assert(target);
+  auto it = symbolTable.find(name);
+  assert(it != symbolTable.end() && "expected an existing inner symbol");
+  it->second = target;
+}
+
+void InnerSymbolTable::remove(StringAttr name) { symbolTable.erase(name); }
 
 /// Get InnerSymbol for an operation.
 StringAttr InnerSymbolTable::getInnerSymbol(Operation *op) {

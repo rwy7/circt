@@ -3736,14 +3736,14 @@ firrtl.circuit "PerFieldPortRetop" {
 // Nine hierpaths total, order fully pinned.
 // CHECK-LABEL:  "MultiRootDeterminism"
 firrtl.circuit "MultiRootDeterminism" {
-  // CHECK-NEXT:     hw.hierpath private @nlaA [@MultiRootDeterminism::@a_1, @A::@w]
+  // CHECK-NEXT:     hw.hierpath private @nlaA [@MultiRootDeterminism::@a_2, @A::@w]
   // CHECK-NEXT:     hw.hierpath private @nlaA_0 [@MultiRootDeterminism::@a_0, @A::@w]
   // CHECK-NEXT:     hw.hierpath private @nlaA_1 [@MultiRootDeterminism::@a, @A::@w]
-  // CHECK-NEXT:     hw.hierpath private @nlaB [@MultiRootDeterminism::@b_1, @B::@w]
-  // CHECK-NEXT:     hw.hierpath private @nlaB_0 [@MultiRootDeterminism::@b_0, @B::@w]
+  // CHECK-NEXT:     hw.hierpath private @nlaB [@MultiRootDeterminism::@b_3, @B::@w]
+  // CHECK-NEXT:     hw.hierpath private @nlaB_0 [@MultiRootDeterminism::@b_1, @B::@w]
   // CHECK-NEXT:     hw.hierpath private @nlaB_1 [@MultiRootDeterminism::@b, @B::@w]
   // CHECK-NEXT:     hw.hierpath private @nlaT [@MultiRootDeterminism::@t, @Trans::@c, @C::@w]
-  // CHECK-NEXT:     hw.hierpath private @nlaD [@MultiRootDeterminism::@d_0, @D::@w]
+  // CHECK-NEXT:     hw.hierpath private @nlaD [@MultiRootDeterminism::@d_4, @D::@w]
   // CHECK-NEXT:     hw.hierpath private @nlaD_0 [@MultiRootDeterminism::@d, @D::@w]
   hw.hierpath private @nlaA [@Mid::@a, @A::@w]
   hw.hierpath private @nlaB [@Mid::@b, @B::@w]
@@ -3774,17 +3774,18 @@ firrtl.circuit "MultiRootDeterminism" {
   firrtl.module private @Mid2() attributes {annotations = [{class = "firrtl.passes.InlineAnnotation"}]} {
     firrtl.instance d sym @d @D()
   }
-  // Inner-sym suffixes on the re-rooted instances are pinned too.
+  // The destination module's inner symbol table shares a suffix counter across
+  // base names. Pin that allocation order on the re-rooted instances too.
   // CHECK:          firrtl.module @MultiRootDeterminism
   // CHECK-NEXT:       firrtl.instance m1_a sym @a @A()
   // CHECK-NEXT:       firrtl.instance m1_b sym @b @B()
   // CHECK-NEXT:       firrtl.instance m2_a sym @a_0 @A()
-  // CHECK-NEXT:       firrtl.instance m2_b sym @b_0 @B()
-  // CHECK-NEXT:       firrtl.instance m3_a sym @a_1 @A()
-  // CHECK-NEXT:       firrtl.instance m3_b sym @b_1 @B()
+  // CHECK-NEXT:       firrtl.instance m2_b sym @b_1 @B()
+  // CHECK-NEXT:       firrtl.instance m3_a sym @a_2 @A()
+  // CHECK-NEXT:       firrtl.instance m3_b sym @b_3 @B()
   // CHECK-NEXT:       firrtl.instance t sym @t @Trans()
   // CHECK-NEXT:       firrtl.instance n1_d sym @d @D()
-  // CHECK-NEXT:       firrtl.instance n2_d sym @d_0 @D()
+  // CHECK-NEXT:       firrtl.instance n2_d sym @d_4 @D()
   firrtl.module @MultiRootDeterminism() {
     firrtl.instance m1 @Mid()
     firrtl.instance m2 @Mid()

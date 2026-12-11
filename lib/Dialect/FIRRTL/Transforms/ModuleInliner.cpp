@@ -172,7 +172,7 @@
 #include "circt/Dialect/HW/HWAttributes.h"
 #include "circt/Dialect/HW/HWOpInterfaces.h"
 #include "circt/Dialect/HW/HWOps.h"
-#include "circt/Dialect/HW/InnerSymbolNamespace.h"
+#include "circt/Dialect/HW/InnerSymbolTable.h"
 #include "circt/Support/Debug.h"
 #include "circt/Support/LLVM.h"
 #include "circt/Support/Utils.h"
@@ -199,7 +199,7 @@ using namespace circt;
 using namespace firrtl;
 
 using hw::InnerRefAttr;
-using InnerRefToNewNameMap = DenseMap<hw::InnerRefAttr, StringAttr>;
+using InnerSymRenameMap = DenseMap<StringAttr, StringAttr>;
 
 //===----------------------------------------------------------------------===//
 // Module classification (P1)
@@ -1209,8 +1209,8 @@ static void mapResultsToWires(IRMapping &mapper, SmallVectorImpl<Value> &wires,
     mapper.map(result, wire);
 }
 
-/// Process each operation, updating InnerRefAttr's using the specified map,
-/// with the given name as the containing IST of the mapped-to sym names.
+/// Retarget cloned operations' inner references from the child module to the
+/// destination module, using the name map for this inlining level.
 ///
 /// Every inner-ref in the cloned ops names the child being inlined, so `map`
 /// covers them all (I11).
@@ -1218,19 +1218,18 @@ static void mapResultsToWires(IRMapping &mapper, SmallVectorImpl<Value> &wires,
 /// A miss is a reference to another module, in an unknown capacity (!).
 /// There is no correct update, so it is diagnosed.
 static LogicalResult replaceInnerRefUsers(ArrayRef<Operation *> newOps,
-                                          const InnerRefToNewNameMap &map,
-                                          StringAttr istName) {
+                                          const InnerSymRenameMap &map,
+                                          StringAttr oldModule,
+                                          StringAttr newModule) {
   hw::InnerRefAttr foreign;
   mlir::AttrTypeReplacer replacer;
-  replacer.addReplacement([&](hw::InnerRefAttr innerRef) {
-    auto it = map.find(innerRef);
-    if (it == map.end()) {
-      if (!foreign)
-        foreign = innerRef;
-      return std::pair{innerRef, WalkResult::skip()};
-    }
-    return std::pair{hw::InnerRefAttr::get(istName, it->second),
-                     WalkResult::skip()};
+  hw::addInnerRefReplacement(replacer, [&](InnerRefAttr ref) -> InnerRefAttr {
+    if (ref.getModule() == oldModule)
+      if (auto name = map.lookup(ref.getName()))
+        return InnerRefAttr::get(newModule, name);
+    if (!foreign)
+      foreign = ref;
+    return {};
   });
   for (auto *op : newOps) {
     replacer.recursivelyReplaceElementsIn(op);
@@ -1239,44 +1238,6 @@ static LogicalResult replaceInnerRefUsers(ArrayRef<Operation *> newOps,
              << foreign << " found while inlining";
   }
   return success();
-}
-
-/// Unique each of `old`'s symbols in `ns`; record old-ref -> new-name entries
-/// in `map` under `istName`.
-static hw::InnerSymAttr uniqueInNamespace(hw::InnerSymAttr old,
-                                          InnerRefToNewNameMap &map,
-                                          hw::InnerSymbolNamespace &ns,
-                                          StringAttr istName) {
-  if (!old || old.empty())
-    return old;
-
-  bool anyChanged = false;
-
-  SmallVector<hw::InnerSymPropertiesAttr> newProps;
-  auto *context = old.getContext();
-  for (auto &prop : old) {
-    auto newSym = ns.newName(prop.getName().strref());
-    if (newSym == prop.getName()) {
-      newProps.push_back(prop);
-      continue;
-    }
-    auto newSymStrAttr = StringAttr::get(context, newSym);
-    auto newProp = hw::InnerSymPropertiesAttr::get(
-        context, newSymStrAttr, prop.getFieldID(), prop.getSymVisibility());
-    anyChanged = true;
-    newProps.push_back(newProp);
-  }
-
-  auto newSymAttr = anyChanged ? hw::InnerSymAttr::get(context, newProps) : old;
-
-  for (auto [oldProp, newProp] : llvm::zip(old, newSymAttr)) {
-    assert(oldProp.getFieldID() == newProp.getFieldID() &&
-           "uniquing must preserve fieldIDs");
-    // Record every prop, changed or not: the map must be total (I11).
-    map[hw::InnerRefAttr::get(istName, oldProp.getName())] = newProp.getName();
-  }
-
-  return newSymAttr;
 }
 
 //===----------------------------------------------------------------------===//
@@ -1322,12 +1283,12 @@ private:
   /// Inlining context, one per module being inlined into.
   struct ModuleInliningContext {
     ModuleInliningContext(FModuleOp module)
-        : module(module), modNamespace(module), b(module.getContext()) {}
+        : module(module), innerSymbols(module), b(module.getContext()) {}
     FModuleOp module; ///< Top-level module for current inlining task.
-    /// Inner-symbol namespace for minted names (I10).
+    /// Inner symbol table for minted names (I10).
     /// Every inlining level below this module shares it.
     /// Built from the pristine body: I12 defers mutation to this one visit.
-    hw::InnerSymbolNamespace modNamespace;
+    hw::InnerSymbolTable innerSymbols;
     OpBuilder b; ///< Builder, insertion point into module.
   };
 
@@ -1338,12 +1299,12 @@ private:
     InliningLevel(ModuleInliningContext &mic, FModuleOp childModule)
         : mic(mic), childModule(childModule) {}
 
-    ModuleInliningContext &mic;              ///< Top-level inlining context.
-    InnerRefToNewNameMap relocatedInnerSyms; ///< Inner-ref rename map.
-    SmallVector<Operation *> newOps;         ///< All cloned operations.
-    SmallVector<Value> wires;                ///< Wires created for ports.
-    FModuleOp childModule;                   ///< The module being inlined.
-    Value debugScope;                        ///< Debug scope of the instance.
+    ModuleInliningContext &mic;           ///< Top-level inlining context.
+    InnerSymRenameMap relocatedInnerSyms; ///< Inner-ref rename map.
+    SmallVector<Operation *> newOps;      ///< All cloned operations.
+    SmallVector<Value> wires;             ///< Wires created for ports.
+    FModuleOp childModule;                ///< The module being inlined.
+    Value debugScope;                     ///< Debug scope of the instance.
     /// VNLAs active at this level, id-sorted (I6; see setActiveNLAsForChild).
     SmallVector<VirtualNLA *> activeNLAs;
 
@@ -1357,6 +1318,7 @@ private:
     /// A level abandoned to a pass failure skips it.
     LogicalResult finalize() {
       return replaceInnerRefUsers(newOps, relocatedInnerSyms,
+                                  childModule.getNameAttr(),
                                   mic.module.getNameAttr());
     }
   };
@@ -1366,6 +1328,9 @@ private:
   /// Rename an operation and unique any symbols it has.
   /// Returns true iff symbol was changed.
   bool rename(StringRef prefix, Operation *op, InliningLevel &il);
+
+  /// Register a clone's inner symbols and record their relocation.
+  bool registerInnerSymbols(hw::InnerSymbolOpInterface op, InliningLevel &il);
 
   /// Rename an instance-like op, uniquing any symbols it has.
   /// Requires old and new operations, to update the hierpath hops involved.
@@ -1395,9 +1360,8 @@ private:
   ///
   /// Matching is per-field by (origMod, origSym), destination-gated (I12/I13).
   /// Needed only to preserve NLA leaf symbols.
-  void updateVirtualNLALeafSymbols(Inliner::InliningLevel &il,
-                                   hw::InnerSymAttr oldSymAttr,
-                                   hw::InnerSymAttr newSymAttr);
+  void updateVirtualNLALeafSymbols(InliningLevel &il,
+                                   const InnerSymRenameMap &names);
 
   /// Compute the contexts active inside a child inlining level: the
   /// intersection (I5/I6) of the parent's active set with the contexts routed
@@ -1619,22 +1583,20 @@ bool Inliner::rename(StringRef prefix, Operation *op, InliningLevel &il) {
 
   // Unique any inner symbols; reflect renames on the active contexts' leaves.
   auto symOp = dyn_cast<hw::InnerSymbolOpInterface>(op);
-  if (!symOp)
+  return symOp && registerInnerSymbols(symOp, il);
+}
+
+bool Inliner::registerInnerSymbols(hw::InnerSymbolOpInterface op,
+                                   InliningLevel &il) {
+  auto oldSymAttr = op.getInnerSymAttr();
+  if (!oldSymAttr)
     return false;
-  auto oldSymAttr = symOp.getInnerSymAttr();
-  auto newSymAttr =
-      uniqueInNamespace(oldSymAttr, il.relocatedInnerSyms, il.mic.modNamespace,
-                        il.childModule.getNameAttr());
-
-  if (!newSymAttr)
+  auto names = il.mic.innerSymbols.insert(op);
+  il.relocatedInnerSyms.insert(names.begin(), names.end());
+  if (oldSymAttr == op.getInnerSymAttr())
     return false;
-
-  // TODO: Gate this on whether this participates in NLAs to avoid
-  // unnecessary scanning.
-  updateVirtualNLALeafSymbols(il, oldSymAttr, newSymAttr);
-  symOp.setInnerSymbolAttr(newSymAttr);
-
-  return newSymAttr != oldSymAttr;
+  updateVirtualNLALeafSymbols(il, names);
+  return true;
 }
 
 bool Inliner::renameInstance(StringRef prefix, InliningLevel &il,
@@ -1735,14 +1697,10 @@ void Inliner::recordContexts(Operation *newOp, const InliningLevel &il) {
     clonedAnnoContexts[newOp] = std::move(annoContexts);
 }
 
-void Inliner::updateVirtualNLALeafSymbols(Inliner::InliningLevel &il,
-                                          hw::InnerSymAttr oldSymAttr,
-                                          hw::InnerSymAttr newSymAttr) {
+void Inliner::updateVirtualNLALeafSymbols(InliningLevel &il,
+                                          const InnerSymRenameMap &names) {
   // TODO: Record per-target leaf NLAs in recordContexts, then jump to them.
   // For now, scan the level's active set.
-  if (!oldSymAttr || oldSymAttr == newSymAttr)
-    return;
-  assert(newSymAttr && "renamed to a null sym?");
   StringAttr origMod = il.childModule.getModuleNameAttr();
   StringAttr destMod = il.mic.module.getModuleNameAttr();
   for (auto *nla : il.activeNLAs) {
@@ -1754,14 +1712,9 @@ void Inliner::updateVirtualNLALeafSymbols(Inliner::InliningLevel &il,
     auto &last = nla->getPathMutable().back();
     // `finalMod` is the I13 ownership gate; `origMod` matching is total because
     // the leaf is cloned from its original def exactly once (I12).
-    if (last.origMod == origMod && last.finalMod == destMod) {
-      for (auto prop : oldSymAttr.getProps()) {
-        if (last.origSym == prop.getName()) {
-          last.finalSym = newSymAttr.getSymIfExists(prop.getFieldID());
-          break;
-        }
-      }
-    }
+    if (last.origMod == origMod && last.finalMod == destMod)
+      if (auto name = names.lookup(last.origSym))
+        last.finalSym = name;
   }
 }
 
@@ -1808,26 +1761,15 @@ void Inliner::mapPortsToWires(StringRef prefix, InliningLevel &il,
     auto arg = target.getArgument(i);
     auto type = type_cast<FIRRTLType>(arg.getType());
 
-    auto oldSymAttr = portInfo[i].sym;
-    auto newSymAttr =
-        uniqueInNamespace(oldSymAttr, il.relocatedInnerSyms,
-                          il.mic.modNamespace, target.getNameAttr());
-
-    // Record the renamed port symbol on the active contexts' leaf hops: a
-    // renamed port that is an NLA leaf must be reflected even when the port
-    // itself carries no annotations.
-    //
-    // The path may be kept alive by an annotation elsewhere.
-    updateVirtualNLALeafSymbols(il, oldSymAttr, newSymAttr);
-
     // The wire keeps the port's annotations verbatim; as with cloneAndRename,
     // the walk only records which contexts own them and P4 rewrites them.
     auto wireOp = WireOp::create(
         il.mic.b, target.getLoc(), type,
         StringAttr::get(context, (prefix + portInfo[i].getName())),
         NameKindEnumAttr::get(context, NameKindEnum::DroppableName),
-        AnnotationSet::forPort(target, i).getArrayAttr(), newSymAttr,
+        AnnotationSet::forPort(target, i).getArrayAttr(), portInfo[i].sym,
         /*forceable=*/UnitAttr{});
+    registerInnerSymbols(wireOp, il);
     recordContexts(wireOp, il);
     Value wire = wireOp.getResult();
     il.wires.push_back(wire);
@@ -2065,6 +2007,9 @@ LogicalResult Inliner::processInstances(FModuleOp module, bool flatten) {
         failed(childIL.finalize()))
       return WalkResult::interrupt();
 
+    if (auto sym = instance.getInnerSymAttr())
+      for (auto prop : sym)
+        mic.innerSymbols.remove(prop.getName());
     instance.erase();
     return WalkResult::skip();
   };
