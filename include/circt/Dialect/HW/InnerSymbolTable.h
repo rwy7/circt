@@ -153,8 +153,7 @@ public:
   /// are not updated.
   DenseMap<StringAttr, StringAttr> insert(InnerSymbolOpInterface op);
 
-  /// Change the target of an existing symbol. Neither inspect nor modify the
-  /// IR; the caller is responsible for keeping the table and IR consistent.
+  /// Change the target of an existing symbol.
   void update(StringAttr name, const InnerSymTarget &target);
 
   /// Remove the symbol with the given name from the table, without changing IR.
