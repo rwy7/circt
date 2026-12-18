@@ -977,8 +977,7 @@ void LowerClassesPass::runOnOperation() {
     if (shouldCreateClass(moduleLike)) {
       if (auto module = dyn_cast<FModuleOp>(moduleLike.getOperation()))
         for (auto path : module.getBodyBlock()->getOps<LocalPathOp>()) {
-          auto target = hw::InnerRefAttr::get(module.getModuleNameAttr(),
-                                              path.getTargetAttr().getAttr());
+          auto target = path.getTargetAttr();
           auto sym = innerSymTables.getInnerSymbolTable(module).lookup(
               target.getName());
           bool isInstance = !sym.isPort() && isa<InstanceOp>(sym.getOp());
