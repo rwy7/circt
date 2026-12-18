@@ -10,8 +10,9 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "circt/Dialect/FIRRTL/FIRRTLAnnotationHelper.h"
+#include "PathResolution.h"
 #include "circt/Dialect/FIRRTL/FIRRTLOps.h"
+#include "circt/Dialect/FIRRTL/FIRRTLUtils.h"
 #include "circt/Dialect/FIRRTL/OwningModuleCache.h"
 #include "circt/Dialect/FIRRTL/Passes.h"
 #include "mlir/Pass/Pass.h"
@@ -102,13 +103,14 @@ struct PathResolver {
     /// Spelling takes the form
     /// "OMReferenceTarget:~Circuit|Foo/bar:Bar>member".
     auto target = unresolved.getTarget();
+    auto kind = parsePathTargetKind(loc, target);
+    if (failed(kind))
+      return failure();
 
     // OMDeleted nodes do not have a target, so it is impossible to resolve
     // them to a real path.  We create a special constant for these path
     // values.
-    if (target.consume_front("OMDeleted:")) {
-      if (!target.empty())
-        return emitError(loc, "OMDeleted references can not have targets");
+    if (!*kind) {
       // Deleted targets are turned into OMReference targets with a dangling
       // id
       // - i.e. the id is not attached to any target.
@@ -120,29 +122,6 @@ struct PathResolver {
       return success();
     }
 
-    // Parse the OM target kind.
-    TargetKind targetKind;
-    if (target.consume_front("OMDontTouchedReferenceTarget")) {
-      targetKind = TargetKind::DontTouch;
-    } else if (target.consume_front("OMInstanceTarget")) {
-      targetKind = TargetKind::Instance;
-    } else if (target.consume_front("OMMemberInstanceTarget")) {
-      targetKind = TargetKind::MemberInstance;
-    } else if (target.consume_front("OMMemberReferenceTarget")) {
-      targetKind = TargetKind::MemberReference;
-    } else if (target.consume_front("OMReferenceTarget")) {
-      targetKind = TargetKind::Reference;
-    } else {
-      return emitError(loc)
-             << "unknown or missing OM reference type in target string: \""
-             << target << "\"";
-    }
-    auto targetKindAttr = TargetKindAttr::get(context, targetKind);
-
-    // Parse the target.
-    if (!target.consume_front(":"))
-      return emitError(loc, "expected ':' in target string");
-
     auto token = tokenizePath(target);
     if (!token)
       return emitError(loc)
@@ -153,19 +132,11 @@ struct PathResolver {
     if (!path)
       return failure();
 
-    // Make sure that we are targeting a leaf of the operation. That way lower
-    // types can't split a single reference into many, and cause ambiguity. If
-    // we are targeting a module, the type will be null.
-    if (Type targetType = path->ref.getType()) {
-      auto fieldId = path->fieldIdx;
-      auto baseType = type_dyn_cast<FIRRTLBaseType>(targetType);
-      if (!baseType)
-        return emitError(loc, "unable to target non-hardware type ")
-               << targetType;
-      targetType = hw::FieldIdImpl::getFinalTypeByFieldID(baseType, fieldId);
-      if (type_isa<BundleType, FVectorType>(targetType))
-        return emitError(loc, "unable to target aggregate type ") << targetType;
-    }
+    if (failed(verifyPathTargetType(
+            *path, [&](StringRef message, Type type) -> LogicalResult {
+              return emitError(loc, "unable to ") << message << type;
+            })))
+      return failure();
 
     auto owningModule = cache.lookup(unresolved);
     StringRef moduleName = "nullptr";
@@ -179,43 +150,31 @@ struct PathResolver {
     if (failed(resolveHierPath(loc, owningModule, *path, hierPathName)))
       return failure();
 
-    auto createAnnotation = [&](FlatSymbolRefAttr hierPathName) {
-      // Create a unique ID.
-      auto id = DistinctAttr::create(UnitAttr::get(context));
-
-      // Create the annotation.
-      NamedAttrList fields;
-      fields.append("id", id);
-      fields.append("class", StringAttr::get(context, "circt.tracker"));
-      if (hierPathName)
-        fields.append("circt.nonlocal", hierPathName);
-      if (path->fieldIdx != 0)
-        fields.append("circt.fieldID", b.getI64IntegerAttr(path->fieldIdx));
-
-      return DictionaryAttr::get(context, fields);
-    };
-
-    // Create the annotation(s).
-    Attribute annotation = createAnnotation(hierPathName);
-
-    // Attach the annotation(s) to the target.
-    auto annoTarget = path->ref;
-    auto targetAnnotations = annoTarget.getAnnotations();
-    targetAnnotations.addAnnotations({annotation});
-    if (targetKindAttr.getValue() == TargetKind::DontTouch)
-      targetAnnotations.addDontTouch();
-    annoTarget.setAnnotations(targetAnnotations);
-
-    // Create a PathOp using the id in the annotation we added to the target.
-    auto dictAttr = cast<DictionaryAttr>(annotation);
-    auto id = cast<DistinctAttr>(dictAttr.get("id"));
-    auto resolved = PathOp::create(b, targetKindAttr, id);
-
-    // Replace the unresolved path with the PathOp.
-    unresolved->replaceAllUsesWith(resolved);
-    unresolved.erase();
-
+    track(unresolved, TargetKindAttr::get(context, **kind), path->ref,
+          path->fieldIdx, hierPathName);
     return success();
+  }
+
+  void track(Operation *path, TargetKindAttr kind, AnnoTarget target,
+             uint64_t fieldID, FlatSymbolRefAttr hierPathName = {}) {
+    ImplicitLocOpBuilder b(path->getLoc(), path);
+    auto id = DistinctAttr::create(b.getUnitAttr());
+    NamedAttrList fields;
+    fields.append("id", id);
+    fields.append("class", b.getStringAttr("circt.tracker"));
+    if (hierPathName)
+      fields.append("circt.nonlocal", hierPathName);
+    if (fieldID)
+      fields.append("circt.fieldID", b.getI64IntegerAttr(fieldID));
+
+    auto annotations = target.getAnnotations();
+    annotations.addAnnotations({fields.getDictionary(b.getContext())});
+    if (kind.getValue() == TargetKind::DontTouch)
+      annotations.addDontTouch();
+    target.setAnnotations(annotations);
+
+    path->replaceAllUsesWith(PathOp::create(b, kind, id));
+    path->erase();
   }
 
   CircuitOp circuit;
