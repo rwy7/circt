@@ -1336,6 +1336,12 @@ def LocalPathOp : FIRRTLOp<"local_path", [
   let assemblyFormat = "$targetKind $target attr-dict";
 }
 
+def EmptyPathOp : FIRRTLOp<"path_empty", [Pure]> {
+  let summary = "Produce a path value with no target";
+  let results = (outs PathType:$result);
+  let assemblyFormat = "attr-dict";
+}
+
 def PathOp : FIRRTLOp<"path", [Pure]> {
   let summary = "Produce a path value";
   let description = [{
