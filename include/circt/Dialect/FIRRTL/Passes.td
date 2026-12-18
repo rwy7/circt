@@ -15,6 +15,16 @@
 
 include "mlir/Pass/PassBase.td"
 
+def ResolveLocalPaths : Pass<"firrtl-resolve-local-paths", "firrtl::CircuitOp"> {
+  let summary = "Resolve paths to inner symbols and forward them through ports";
+  let description = [{
+    Resolve unresolved paths and tracker-based paths to unique targets beneath
+    their containing modules. Materialize a `firrtl.local_path` at each target
+    and forward the resulting property through the intervening instances.
+    Paths without a target become `firrtl.path_empty` if their kind allows it.
+  }];
+}
+
 def ResolvePaths : Pass<"firrtl-resolve-paths", "firrtl::CircuitOp"> {
   let summary = "Lowers UnresolvedPathOps to PathOps";
   let description = [{

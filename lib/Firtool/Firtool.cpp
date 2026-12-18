@@ -36,6 +36,8 @@ addPreprocessCircuitPasses(mlir::OpPassManager &cpm,
   // Legalize away "open" aggregates to hw-only versions.
   cpm.addPass(firrtl::createLowerOpenAggs());
 
+  if (opt.shouldResolveLocalPaths())
+    cpm.addPass(firrtl::createResolveLocalPaths());
   cpm.addPass(firrtl::createResolvePaths());
 
   cpm.addPass(firrtl::createLowerFIRRTLAnnotations(
@@ -639,6 +641,11 @@ public:
                                   "release", "Compile with optimizations")),
       llvm::cl::init(firtool::FirtoolOptions::BuildModeDefault)};
 
+  llvm::cl::opt<bool> resolveLocalPaths{
+      "resolve-local-paths",
+      llvm::cl::desc("Resolve paths by forwarding them through property ports"),
+      llvm::cl::init(false)};
+
   llvm::cl::opt<bool> disableLayerSink{"disable-layer-sink",
                                        llvm::cl::desc("Disable layer sink"),
                                        llvm::cl::init(false)};
@@ -954,14 +961,15 @@ circt::firtool::FirtoolOptions::FirtoolOptions()
       probesToSignals(false),
       preserveAggregate(firrtl::PreserveAggregate::None),
       preserveMode(firrtl::PreserveValues::None), enableDebugInfo(false),
-      buildMode(BuildModeRelease), disableLayerSink(false),
-      disableOptimization(false), vbToBV(false), noDedup(false),
-      companionMode(firrtl::CompanionMode::Bind), noViews(false),
-      disableAggressiveMergeConnections(false), lowerMemories(false),
-      blackBoxRootPath(""), replSeqMem(false), replSeqMemFile(""),
-      ignoreReadEnableMem(false), disableRandom(RandomKind::None),
-      outputAnnotationFilename(""), enableAnnotationWarning(false),
-      warnOnTruncation(false), lowerToCore(false), addMuxPragmas(false),
+      buildMode(BuildModeRelease), resolveLocalPaths(false),
+      disableLayerSink(false), disableOptimization(false), vbToBV(false),
+      noDedup(false), companionMode(firrtl::CompanionMode::Bind),
+      noViews(false), disableAggressiveMergeConnections(false),
+      lowerMemories(false), blackBoxRootPath(""), replSeqMem(false),
+      replSeqMemFile(""), ignoreReadEnableMem(false),
+      disableRandom(RandomKind::None), outputAnnotationFilename(""),
+      enableAnnotationWarning(false), warnOnTruncation(false),
+      lowerToCore(false), addMuxPragmas(false),
       verificationFlavor(firrtl::VerificationFlavor::None),
       emitSeparateAlwaysBlocks(false),
       addVivadoRAMAddressConflictSynthesisBugWorkaround(false),
@@ -986,6 +994,7 @@ circt::firtool::FirtoolOptions::FirtoolOptions()
   preserveMode = clOptions->preserveMode;
   enableDebugInfo = clOptions->enableDebugInfo;
   buildMode = clOptions->buildMode;
+  resolveLocalPaths = clOptions->resolveLocalPaths;
   disableLayerSink = clOptions->disableLayerSink;
   disableOptimization = clOptions->disableOptimization;
   vbToBV = clOptions->vbToBV;

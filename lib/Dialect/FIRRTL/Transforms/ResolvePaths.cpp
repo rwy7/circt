@@ -155,6 +155,21 @@ struct PathResolver {
     return success();
   }
 
+  LogicalResult resolve(LocalPathOp path) {
+    auto module = path->getParentOfType<FModuleOp>();
+    auto target = innerSymTables.getInnerSymbolTable(module).lookup(
+        path.getTargetAttr().getAttr());
+    if (!target)
+      return path.emitOpError()
+             << "cannot resolve inner symbol " << path.getTargetAttr();
+
+    AnnoTarget annoTarget = OpAnnoTarget(target.getOp());
+    if (target.isPort())
+      annoTarget = PortAnnoTarget(module, target.getPort());
+    track(path, path.getTargetKindAttr(), annoTarget, target.getField());
+    return success();
+  }
+
   void track(Operation *path, TargetKindAttr kind, AnnoTarget target,
              uint64_t fieldID, FlatSymbolRefAttr hierPathName = {}) {
     ImplicitLocOpBuilder b(path->getLoc(), path);
@@ -179,6 +194,7 @@ struct PathResolver {
 
   CircuitOp circuit;
   SymbolTable symbolTable;
+  hw::InnerSymbolTableCollection innerSymTables;
   CircuitTargetCache targetCache;
   InstanceGraph &instanceGraph;
   InstancePathCache instancePathCache;
@@ -204,11 +220,11 @@ void ResolvePathsPass::runOnOperation() {
   auto &instanceGraph = getAnalysis<InstanceGraph>();
   PathResolver resolver(circuit, instanceGraph);
   OwningModuleCache cache(instanceGraph);
-  auto result = circuit.walk([&](UnresolvedPathOp unresolved) {
-    if (failed(resolver.resolve(cache, unresolved))) {
-      signalPassFailure();
-      return WalkResult::interrupt();
-    }
+  auto result = circuit.walk([&](Operation *op) {
+    if (auto path = dyn_cast<LocalPathOp>(op))
+      return WalkResult(resolver.resolve(path));
+    if (auto path = dyn_cast<UnresolvedPathOp>(op))
+      return WalkResult(resolver.resolve(cache, path));
     return WalkResult::advance();
   });
   if (result.wasInterrupted())

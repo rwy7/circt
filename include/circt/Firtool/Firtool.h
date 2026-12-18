@@ -136,6 +136,7 @@ public:
   }
   bool shouldConvertProbesToSignals() const { return probesToSignals; }
   bool shouldReplaceSequentialMemories() const { return replSeqMem; }
+  bool shouldResolveLocalPaths() const { return resolveLocalPaths; }
   bool shouldDisableLayerSink() const { return disableLayerSink; }
   bool shouldDisableOptimization() const { return disableOptimization; }
   bool shouldLowerMemories() const { return lowerMemories; }
@@ -238,6 +239,11 @@ public:
 
   FirtoolOptions &setBuildMode(BuildMode value) {
     buildMode = value;
+    return *this;
+  }
+
+  FirtoolOptions &setResolveLocalPaths(bool value) {
+    resolveLocalPaths = value;
     return *this;
   }
 
@@ -460,6 +466,7 @@ private:
   firrtl::PreserveValues::PreserveMode preserveMode;
   bool enableDebugInfo;
   BuildMode buildMode;
+  bool resolveLocalPaths;
   bool disableLayerSink;
   bool disableOptimization;
   bool vbToBV;
