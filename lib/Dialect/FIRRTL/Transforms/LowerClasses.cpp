@@ -10,6 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "PathResolution.h"
 #include "circt/Analysis/FIRRTLInstanceInfo.h"
 #include "circt/Dialect/FIRRTL/FIRRTLAnnotationHelper.h"
 #include "circt/Dialect/FIRRTL/FIRRTLAnnotations.h"
@@ -135,6 +136,10 @@ struct PathInfoTable {
   // over, so ensure stability.
   llvm::MapVector<DistinctAttr, PathInfo> table;
 
+  // Hierarchical paths for inner symbols, recorded before the operations move
+  // out of their defining modules.
+  DenseMap<Operation *, std::pair<FlatSymbolRefAttr, bool>> localPaths;
+
 private:
   // Module name attributes indicating modules whose base path input should
   // be used as alternate base paths.
@@ -258,6 +263,7 @@ private:
     StringAttr altBasePathModule;
     // This is null if the path has no owning module.
     ArrayAttr pathAttr;
+    bool canBeInstanceTarget;
   };
 
   // Run the main logic.
@@ -670,7 +676,9 @@ PathTracker::processPathTrackers(const AnnoTarget &target) {
     }
 
     // Record the path operation associated with the path op.
-    entries.push_back({op, id, altBasePathModule, pathAttr});
+    entries.push_back(
+        {op, id, altBasePathModule, pathAttr,
+         isa<OpAnnoTarget>(target) && isa<InstanceOp, FModuleLike>(op)});
 
     // Remove this annotation from the operation.
     return true;
@@ -716,11 +724,7 @@ LogicalResult PathTracker::updatePathInfoTable(PathInfoTable &pathInfoTable,
       return failure();
     }
 
-    // Check if the op is targetable by an instance target. The op pointer may
-    // be invalidated later, so this is the last time we want to access it here.
-    bool canBeInstanceTarget = isa<InstanceOp, FModuleLike>(entry.op);
-
-    pathInfo = {entry.op->getLoc(), canBeInstanceTarget,
+    pathInfo = {entry.op->getLoc(), entry.canBeInstanceTarget,
                 cache.getRefFor(entry.pathAttr), entry.altBasePathModule};
   }
   return success();
@@ -962,6 +966,7 @@ void LowerClassesPass::runOnOperation() {
 
   // Create new OM Class ops serially while tracking modules that need port
   // erasure.
+  hw::InnerSymbolTableCollection innerSymTables;
   DenseMap<StringAttr, firrtl::ClassType> classTypeTable;
   SmallVector<FModuleLike> modulesToErasePortsFrom;
   for (auto *node : *instanceGraph) {
@@ -970,6 +975,18 @@ void LowerClassesPass::runOnOperation() {
       continue;
 
     if (shouldCreateClass(moduleLike)) {
+      if (auto module = dyn_cast<FModuleOp>(moduleLike.getOperation()))
+        for (auto path : module.getBodyBlock()->getOps<LocalPathOp>()) {
+          auto target = hw::InnerRefAttr::get(module.getModuleNameAttr(),
+                                              path.getTargetAttr().getAttr());
+          auto sym = innerSymTables.getInnerSymbolTable(module).lookup(
+              target.getName());
+          bool isInstance = !sym.isPort() && isa<InstanceOp>(sym.getOp());
+          pathInfoTable.localPaths.insert(
+              {path,
+               {cache.getRefFor(ArrayAttr::get(ctx, {target})), isInstance}});
+        }
+
       auto omClass = createClass(moduleLike, pathInfoTable, intraPassMutex);
       auto &classLoweringState = loweringState.classLoweringStateTable[omClass];
       // For external modules with the same defname, the same omClass is reused.
@@ -2001,6 +2018,33 @@ static LogicalResult binaryOpConversion(FIRRTLOp op,
   return success();
 }
 
+static om::TargetKind getOMPathTargetKind(TargetKind kind, bool isInstance) {
+  switch (kind) {
+  case TargetKind::DontTouch:
+    return om::TargetKind::DontTouch;
+  case TargetKind::Reference:
+    return om::TargetKind::Reference;
+  case TargetKind::Instance:
+    return om::TargetKind::Instance;
+  case TargetKind::MemberInstance:
+  case TargetKind::MemberReference:
+    return isInstance ? om::TargetKind::MemberInstance
+                      : om::TargetKind::MemberReference;
+  }
+  llvm_unreachable("unknown path target kind");
+}
+
+struct EmptyPathOpConversion : public OpConversionPattern<firrtl::EmptyPathOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(firrtl::EmptyPathOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    rewriter.replaceOpWithNewOp<om::EmptyPathOp>(op);
+    return success();
+  }
+};
+
 struct PathOpConversion : public OpConversionPattern<firrtl::PathOp> {
 
   PathOpConversion(TypeConverter &typeConverter, MLIRContext *context,
@@ -2022,10 +2066,8 @@ struct PathOpConversion : public OpConversionPattern<firrtl::PathOp> {
     // If the target was optimized away, then replace the path operation with
     // a deleted path.
     if (pathInfoIt == pathInfoTable.table.end()) {
-      if (op.getTargetKind() == firrtl::TargetKind::DontTouch)
-        return emitError(op.getLoc(), "DontTouch target was deleted");
-      if (op.getTargetKind() == firrtl::TargetKind::Instance)
-        return emitError(op.getLoc(), "Instance target was deleted");
+      if (failed(verifyDeletedPath(op)))
+        return failure();
       rewriter.replaceOpWithNewOp<om::EmptyPathOp>(op);
       return success();
     }
@@ -2033,31 +2075,13 @@ struct PathOpConversion : public OpConversionPattern<firrtl::PathOp> {
     auto pathInfo = pathInfoIt->second;
     auto symbol = pathInfo.symRef;
 
-    // Convert the target kind to an OMIR target.  Member references are updated
-    // to reflect the current kind of reference.
-    om::TargetKind targetKind;
-    switch (op.getTargetKind()) {
-    case firrtl::TargetKind::DontTouch:
-      targetKind = om::TargetKind::DontTouch;
-      break;
-    case firrtl::TargetKind::Reference:
-      targetKind = om::TargetKind::Reference;
-      break;
-    case firrtl::TargetKind::Instance:
-      if (!pathInfo.canBeInstanceTarget)
-        return emitError(op.getLoc(), "invalid target for instance path")
-                   .attachNote(pathInfo.loc)
-               << "target not instance or module";
-      targetKind = om::TargetKind::Instance;
-      break;
-    case firrtl::TargetKind::MemberInstance:
-    case firrtl::TargetKind::MemberReference:
-      if (pathInfo.canBeInstanceTarget)
-        targetKind = om::TargetKind::MemberInstance;
-      else
-        targetKind = om::TargetKind::MemberReference;
-      break;
-    }
+    if (op.getTargetKind() == TargetKind::Instance &&
+        !pathInfo.canBeInstanceTarget)
+      return emitError(op.getLoc(), "invalid target for instance path")
+                 .attachNote(pathInfo.loc)
+             << "target not instance or module";
+    auto targetKind =
+        getOMPathTargetKind(op.getTargetKind(), pathInfo.canBeInstanceTarget);
 
     // If we are using an alternative base path for this path, get it from the
     // passthrough port on the enclosing class.
@@ -2091,6 +2115,29 @@ struct PathOpConversion : public OpConversionPattern<firrtl::PathOp> {
     rewriter.replaceOpWithNewOp<om::PathCreateOp>(
         op, pathType, om::TargetKindAttr::get(op.getContext(), targetKind),
         basePath, symbol);
+    return success();
+  }
+
+  const PathInfoTable &pathInfoTable;
+};
+
+struct LocalPathOpConversion : public OpConversionPattern<LocalPathOp> {
+  LocalPathOpConversion(TypeConverter &typeConverter, MLIRContext *context,
+                        const PathInfoTable &pathInfoTable)
+      : OpConversionPattern(typeConverter, context),
+        pathInfoTable(pathInfoTable) {}
+
+  LogicalResult
+  matchAndRewrite(LocalPathOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto [symbol, isInstance] = pathInfoTable.localPaths.lookup(op);
+    assert(symbol && "expected a hierarchical path for the inner symbol");
+    auto *context = op.getContext();
+    rewriter.replaceOpWithNewOp<om::PathCreateOp>(
+        op, om::PathType::get(context),
+        om::TargetKindAttr::get(
+            context, getOMPathTargetKind(op.getTargetKind(), isInstance)),
+        op->getBlock()->getArgument(0), symbol);
     return success();
   }
 
@@ -2487,8 +2534,9 @@ static void populateRewritePatterns(
     const DenseMap<StringAttr, firrtl::ClassType> &classTypeTable) {
   patterns.add<FIntegerConstantOpConversion>(converter, patterns.getContext());
   patterns.add<StringConstantOpConversion>(converter, patterns.getContext());
-  patterns.add<PathOpConversion>(converter, patterns.getContext(),
-                                 pathInfoTable);
+  patterns.add<PathOpConversion, LocalPathOpConversion>(
+      converter, patterns.getContext(), pathInfoTable);
+  patterns.add<EmptyPathOpConversion>(converter, patterns.getContext());
   patterns.add<WireOpConversion>(converter, patterns.getContext());
   patterns.add<AnyCastOpConversion>(converter, patterns.getContext());
   patterns.add<ObjectSubfieldOpConversion>(converter, patterns.getContext(),
